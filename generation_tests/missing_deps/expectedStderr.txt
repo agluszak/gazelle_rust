@@ -1,1 +1,1 @@
-gazelle: //:lib: no match for missing
+gazelle: : rust//:lib: no match for missing

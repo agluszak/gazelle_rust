@@ -1,0 +1,44 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+rust_library(
+    name = "shapes",
+    srcs = [
+        "src/area.rs",
+        "src/area/square.rs",
+        "src/lib.rs",
+    ],
+    compile_data = ["src/help.txt"],
+    proc_macro_deps = ["@crates//:indoc"],
+    visibility = ["//visibility:public"],
+    deps = ["@crates//:serde-json"],
+)
+
+rust_binary(
+    name = "draw",
+    srcs = ["src/bin/draw.rs"],
+    visibility = ["//visibility:public"],
+    deps = [":shapes"],
+)
+
+rust_binary(
+    name = "paint",
+    srcs = [
+        "src/bin/paint/color.rs",
+        "src/bin/paint/main.rs",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [":shapes"],
+)
+
+rust_test(
+    name = "corners",
+    srcs = ["tests/corners.rs"],
+    visibility = ["//visibility:public"],
+    deps = [":shapes"],
+)
+
+rust_test(
+    name = "shapes_test",
+    crate = ":shapes",
+    deps = ["@crates//:tempfile"],
+)

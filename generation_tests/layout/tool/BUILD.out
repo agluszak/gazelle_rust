@@ -1,0 +1,8 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary")
+
+rust_binary(
+    name = "tool",
+    srcs = ["src/main.rs"],
+    proc_macro_deps = ["//derive"],
+    visibility = ["//visibility:public"],
+)

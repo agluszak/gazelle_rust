@@ -1,14 +1,13 @@
 package rust_language
 
 import (
+	"context"
 	"sort"
 	"strings"
 
-	"github.com/bazelbuild/bazel-gazelle/config"
-	"github.com/bazelbuild/bazel-gazelle/label"
-	"github.com/bazelbuild/bazel-gazelle/repo"
-	"github.com/bazelbuild/bazel-gazelle/resolve"
-	"github.com/bazelbuild/bazel-gazelle/rule"
+	"github.com/bazel-contrib/bazel-gazelle/v2/label"
+	"github.com/bazel-contrib/bazel-gazelle/v2/resolve"
+	"github.com/bazel-contrib/bazel-gazelle/v2/rule"
 )
 
 func getCrateName(r *rule.Rule) string {
@@ -19,8 +18,8 @@ func getCrateName(r *rule.Rule) string {
 	return crateName
 }
 
-func (l *rustLang) Imports(c *config.Config, r *rule.Rule,
-	f *rule.File) []resolve.ImportSpec {
+func (l *rustLang) Imports(ctx context.Context, args resolve.ImportsArgs) (resolve.ImportsResult, error) {
+	r := args.Rule
 
 	// return nil by default
 	var specs []resolve.ImportSpec
@@ -56,26 +55,17 @@ func (l *rustLang) Imports(c *config.Config, r *rule.Rule,
 		}
 	}
 
-	return specs
+	return resolve.ImportsResult{Imports: specs}, nil
 }
 
-func (*rustLang) Embeds(r *rule.Rule, from label.Label) []label.Label {
-	return nil
-}
-
-func (*rustLang) CrossResolve(c *config.Config, ix *resolve.RuleIndex,
-	spec resolve.ImportSpec, lang string) []resolve.FindResult {
-
-	return []resolve.FindResult{}
-}
-
-func (l *rustLang) Resolve(c *config.Config, ix *resolve.RuleIndex,
-	rc *repo.RemoteCache, r *rule.Rule, ruleData interface{}, from label.Label) {
+func (l *rustLang) Resolve(ctx context.Context, args resolve.ResolveArgs) error {
+	c, r, from := args.Config, args.Rule, args.From
+	p := &problems{}
 
 	cfg := l.GetConfig(c)
 
 	if SliceContains(resolvableDefs, r.Kind()) {
-		ruleData := ruleData.(RuleData)
+		ruleData := args.Imports.(RuleData)
 		deps := map[label.Label]bool{}
 		procMacroDeps := map[label.Label]bool{}
 		// aliases map: label -> local_name (for renamed dependencies)
@@ -140,12 +130,12 @@ func (l *rustLang) Resolve(c *config.Config, ix *resolve.RuleIndex,
 
 				is_proc_macro := false
 
-				resolvedLabel, found := l.resolveCrate(cfg, c, ix, l.Name(), actualCrate, ruleData.parentCrateName, from)
+				resolvedLabel, found := l.resolveCrate(ctx, p, cfg, args, l.Name(), actualCrate, ruleData.parentCrateName)
 				if resolvedLabel != nil {
 					is_proc_macro = false
 				}
 				if !found {
-					resolvedLabel, found = l.resolveCrate(cfg, c, ix, procMacroLangName, actualCrate, ruleData.parentCrateName, from)
+					resolvedLabel, found = l.resolveCrate(ctx, p, cfg, args, procMacroLangName, actualCrate, ruleData.parentCrateName)
 					if resolvedLabel != nil {
 						is_proc_macro = true
 					}
@@ -170,7 +160,7 @@ func (l *rustLang) Resolve(c *config.Config, ix *resolve.RuleIndex,
 						}
 					}
 				} else {
-					l.Log(c, logErr, from, "no match for %s\n", imp)
+					p.Add(from, "no match for %s", imp)
 				}
 			}
 		}
@@ -183,6 +173,8 @@ func (l *rustLang) Resolve(c *config.Config, ix *resolve.RuleIndex,
 		maybeSetAttrStrings(r, "proc_macro_deps", finalizeDeps(procMacroDeps, from))
 		maybeSetAliases(r, aliases, from)
 	}
+
+	return p.Err()
 }
 
 func maybeSetAttrStrings(r *rule.Rule, attr string, val []string) {
@@ -211,24 +203,26 @@ func maybeSetAliases(r *rule.Rule, aliases map[label.Label]string, from label.La
 	r.SetAttr("aliases", aliasMap)
 }
 
-func (l *rustLang) resolveCrateVersion(cfg *rustConfig, c *config.Config,
-	parentCrateName string, crateToResolve string, from label.Label) string {
+func (l *rustLang) resolveCrateVersion(p *problems, cfg *rustConfig,
+	parentCrateName string, crateToResolve string, from label.Label) (string, bool) {
 	if parentCrateName == "" {
-		l.Log(c, logFatal, from, "unable to infer the parent crate name while resolving the version of %s", crateToResolve)
+		p.Fatal(from, "unable to infer the parent crate name while resolving the version of %s", crateToResolve)
+		return "", false
 	}
 
 	var dependencyVersions map[string]string = cfg.LockfileCrates.DependenciesPerCrate[parentCrateName]
 
 	version, ok := dependencyVersions[crateToResolve]
 	if !ok {
-		l.Log(c, logFatal, from, "failed to resolve the version of %s based on the Cargo lockfile", crateToResolve)
+		p.Fatal(from, "failed to resolve the version of %s based on the Cargo lockfile", crateToResolve)
 	}
 
-	return version
+	return version, ok
 }
 
-func (l *rustLang) resolveCrate(cfg *rustConfig, c *config.Config, ix *resolve.RuleIndex,
-	lang string, imp string, parentCrateName string, from label.Label) (*label.Label, bool) {
+func (l *rustLang) resolveCrate(ctx context.Context, p *problems, cfg *rustConfig,
+	args resolve.ResolveArgs, lang string, imp string, parentCrateName string) (*label.Label, bool) {
+	c, from := args.Config, args.From
 	spec := resolve.ImportSpec{
 		Lang: lang,
 		Imp:  imp,
@@ -236,9 +230,16 @@ func (l *rustLang) resolveCrate(cfg *rustConfig, c *config.Config, ix *resolve.R
 
 	if Builtins[spec.Imp] {
 		return nil, true
-	} else if override, ok := resolve.FindRuleWithOverride(c, spec, l.Name()); ok {
+	}
+
+	candidates, err := args.Index.Find(ctx, c, spec, l.Name())
+	if err != nil {
+		p.Add(from, "%w", err)
+	}
+
+	if override, ok := resolve.FindRuleWithOverride(c, spec, l.Name()); ok {
 		return &override, true
-	} else if candidates := ix.FindRulesByImportWithConfig(c, spec, l.Name()); len(candidates) >= 1 {
+	} else if len(candidates) >= 1 {
 		if len(candidates) == 1 {
 			return &candidates[0].Label, true
 		} else {
@@ -246,21 +247,25 @@ func (l *rustLang) resolveCrate(cfg *rustConfig, c *config.Config, ix *resolve.R
 			for _, candidate := range candidates {
 				candidateLabels = append(candidateLabels, candidate.Label.String())
 			}
-			l.Log(c, logErr, from, "multiple matches found for %s: [%s]\n", spec.Imp, strings.Join(candidateLabels, ", "))
+			p.Add(from, "multiple matches found for %s: [%s]", spec.Imp, strings.Join(candidateLabels, ", "))
 			return nil, true
 		}
 	} else if crate, ok := cfg.LockfileCrates.Crates[spec]; ok {
 		var crateLabel label.Label
 		var err error
 		if cfg.LockfileCrates.Multiversion[crate] {
-			version := l.resolveCrateVersion(cfg, c, parentCrateName, crate, from)
+			version, ok := l.resolveCrateVersion(p, cfg, parentCrateName, crate, from)
+			if !ok {
+				return nil, true
+			}
 			crateLabel, err = label.Parse(cfg.CratesPrefix + crate + "-" + version)
 		} else {
 			crateLabel, err = label.Parse(cfg.CratesPrefix + crate)
 		}
 
 		if err != nil {
-			l.Log(c, logFatal, from, "bad %s: %v\n", cratesPrefixDirective, err)
+			p.Fatal(from, "bad %s: %v", cratesPrefixDirective, err)
+			return nil, true
 		}
 
 		// track this crate as used

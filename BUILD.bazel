@@ -39,16 +39,6 @@ gazelle(
 # gazelle:prefix github.com/calsign/gazelle_rust
 gazelle(name = "gazelle_bootstrap")
 
-gazelle(
-    name = "gazelle_update_repos",
-    args = [
-        "-from_file=go.mod",
-        "-to_macro=go_deps.bzl%go_dependencies",
-        "-prune",
-    ],
-    command = "update-repos",
-)
-
 # NOTE: need to use the version of prost from rules_rust so that it matches
 # gazelle:resolve rust prost @rules_rust_prost//private/3rdparty/crates:prost
 

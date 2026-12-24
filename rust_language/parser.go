@@ -1,10 +1,10 @@
 package rust_language
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"os/exec"
 
@@ -23,28 +23,38 @@ type Parser struct {
 	marshalOptions *proto.MarshalOptions
 }
 
-func NewParser() *Parser {
+func StartParser(ctx context.Context) (*Parser, error) {
 	path, err := bazel.Runfile("rust_parser/rust_parser")
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
-	cmd := exec.Command(path, "stream-proto")
+	cmd := exec.CommandContext(ctx, path, "stream-proto")
+	cmd.Stderr = os.Stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
-	cmd.Stderr = os.Stderr
-	cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
 	return &Parser{
 		cmd:            cmd,
 		stdin:          stdin,
 		stdout:         stdout,
 		marshalOptions: &proto.MarshalOptions{},
+	}, nil
+}
+
+// Stop tells the parser that there are no more requests, and waits for it to finish.
+func (p *Parser) Stop() error {
+	if err := p.stdin.Close(); err != nil {
+		return err
 	}
+	return p.cmd.Wait()
 }
 
 var buf []byte = make([]byte, 1024)
@@ -60,9 +70,8 @@ func (p *Parser) WriteRequest(request *pb.Request) error {
 		return err
 	}
 
-	p.stdin.Write(buf)
-
-	return nil
+	_, err = p.stdin.Write(buf)
+	return err
 }
 
 func ReadResponse[M proto.Message](p *Parser, response M) error {
@@ -75,7 +84,7 @@ func ReadResponse[M proto.Message](p *Parser, response M) error {
 	}
 	size, n := protowire.ConsumeFixed32(buf[:sf32])
 	if n != sf32 {
-		log.Fatalf("n: %v\n", n)
+		return errors.New("invalid size")
 	}
 	if size > uint32(len(buf)) {
 		// grow buffer as neeeded

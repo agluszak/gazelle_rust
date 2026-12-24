@@ -1,8 +1,12 @@
 package rust_language
 
 import (
-	"github.com/bazelbuild/bazel-gazelle/config"
-	"github.com/bazelbuild/bazel-gazelle/resolve"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/bazel-contrib/bazel-gazelle/v2/resolve"
+	"github.com/bazelbuild/buildtools/build"
 
 	pb "github.com/calsign/gazelle_rust/proto"
 )
@@ -21,6 +25,8 @@ type LockfileCrates struct {
 	Multiversion map[string]bool
 	// dependencies per crate, the inner map is names to versions
 	DependenciesPerCrate map[string](map[string]string)
+	// packages that the project itself depends on, as opposed to only its dependencies
+	Declared map[string]bool
 	// track which crates have been used so that we can report unused crates
 	UsedCrates map[string]bool
 }
@@ -30,31 +36,63 @@ func EmptyLockfileCrates() *LockfileCrates {
 		Crates:               make(map[resolve.ImportSpec]string),
 		Multiversion:         make(map[string]bool),
 		DependenciesPerCrate: make(map[string](map[string]string)),
+		Declared:             make(map[string]bool),
 		UsedCrates:           make(map[string]bool),
 	}
 }
 
-func (l *rustLang) NewLockfileCrates(c *config.Config, lockfilePath string, cargo bool) *LockfileCrates {
-	lockfileCrates := EmptyLockfileCrates()
+func (l *rustLang) ReadBazelLockfile(p *problems, path string) *LockfileCrates {
+	return l.readLockfile(p, path, &pb.LockfileCratesRequest{
+		Lockfile: &pb.LockfileCratesRequest_LockfilePath{LockfilePath: path},
+	})
+}
 
-	var request *pb.LockfileCratesRequest
-	if cargo {
-		request = &pb.LockfileCratesRequest{
-			Lockfile: &pb.LockfileCratesRequest_CargoLockfilePath{
-				CargoLockfilePath: lockfilePath,
-			},
+func (l *rustLang) ReadCargoLockfile(p *problems, path string) *LockfileCrates {
+	return l.readLockfile(p, path, &pb.LockfileCratesRequest{
+		Lockfile: &pb.LockfileCratesRequest_CargoLockfilePath{CargoLockfilePath: path},
+	})
+}
+
+// ReadCrateSpecs reads the crates that a module file declares with crate.spec(). A spec does not
+// say whether its crate is a proc macro, so those need rust_override_proc_macro.
+func ReadCrateSpecs(p *problems, path string) *LockfileCrates {
+	crates := EmptyLockfileCrates()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		p.Fatal(path, "failed to read crate specs: %v", err)
+		return crates
+	}
+	file, err := build.ParseModule(path, data)
+	if err != nil {
+		p.Fatal(path, "failed to parse crate specs: %v", err)
+		return crates
+	}
+
+	for _, stmt := range file.Stmt {
+		call, ok := stmt.(*build.CallExpr)
+		if !ok {
+			continue
 		}
-	} else {
-		request = &pb.LockfileCratesRequest{
-			Lockfile: &pb.LockfileCratesRequest_LockfilePath{
-				LockfilePath: lockfilePath,
-			},
+		if tag, ok := call.X.(*build.DotExpr); !ok || tag.Name != "spec" {
+			continue
+		}
+		if name := build.NewRule(call).AttrString("package"); name != "" {
+			spec := resolve.ImportSpec{Lang: langName, Imp: strings.ReplaceAll(name, "-", "_")}
+			crates.Crates[spec] = name
+			crates.Declared[name] = true
 		}
 	}
+	return crates
+}
+
+func (l *rustLang) readLockfile(p *problems, lockfilePath string, request *pb.LockfileCratesRequest) *LockfileCrates {
+	lockfileCrates := EmptyLockfileCrates()
 
 	response, err := l.Parser.GetLockfileCrates(request)
 	if err != nil {
-		l.Log(c, logFatal, lockfilePath, "failed to parse lockfile crates: %v", err)
+		p.Fatal(lockfilePath, "failed to parse lockfile crates: %v", err)
+		return lockfileCrates
 	}
 
 	var requestedVersions = make(map[string](map[string]bool))
@@ -93,6 +131,14 @@ func (l *rustLang) NewLockfileCrates(c *config.Config, lockfilePath string, carg
 		}
 	}
 
+	for _, crate := range response.Crates {
+		// Only a Cargo.lock has workspace members, and also lists indirect dependencies.
+		_, requested := requestedVersions[crate.Name]
+		if !crate.WorkspaceMember && (requested || len(lockfileCrates.DependenciesPerCrate) == 0) {
+			lockfileCrates.Declared[crate.Name] = true
+		}
+	}
+
 	for crate, versions := range requestedVersions {
 		lockfileCrates.Multiversion[crate] = len(versions) > 1
 	}
@@ -103,11 +149,12 @@ func (l *rustLang) NewLockfileCrates(c *config.Config, lockfilePath string, carg
 func (l *LockfileCrates) UnusedCrates(allowedUnusedCrates map[string]bool) []string {
 	unusedCrates := []string{}
 
-	for _, crate := range l.Crates {
+	for crate := range l.Declared {
 		if !l.UsedCrates[crate] && !allowedUnusedCrates[crate] {
 			unusedCrates = append(unusedCrates, crate)
 		}
 	}
+	sort.Strings(unusedCrates)
 
 	return unusedCrates
 }

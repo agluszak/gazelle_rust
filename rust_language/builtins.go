@@ -1,7 +1,7 @@
 package rust_language
 
 import (
-	"github.com/bazelbuild/bazel-gazelle/label"
+	"github.com/bazel-contrib/bazel-gazelle/v2/label"
 )
 
 // modules provided by rust

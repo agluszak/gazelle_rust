@@ -1,14 +1,18 @@
 package rust_language
 
 import (
-	"flag"
+	"context"
+	"fmt"
 	"path"
 	"strconv"
 	"strings"
 
-	"github.com/bazelbuild/bazel-gazelle/config"
-	"github.com/bazelbuild/bazel-gazelle/language"
-	"github.com/bazelbuild/bazel-gazelle/rule"
+	"github.com/bazel-contrib/bazel-gazelle/v2/config"
+	gzerrors "github.com/bazel-contrib/bazel-gazelle/v2/errors"
+	"github.com/bazel-contrib/bazel-gazelle/v2/label"
+	"github.com/bazel-contrib/bazel-gazelle/v2/language"
+	"github.com/bazel-contrib/bazel-gazelle/v2/resolve"
+	"github.com/bazel-contrib/bazel-gazelle/v2/rule"
 )
 
 var (
@@ -22,10 +26,15 @@ var (
 	//  - pure_bazel (default): read sources to generate build files
 	//  - generate_from_cargo: read Cargo.toml files for crate structure; read sources for
 	//    dependencies
+	//  - generate_from_layout: find crates where Cargo looks for them by default (src/lib.rs,
+	//    src/main.rs, src/bin, tests, ...), without a Cargo.toml
 	modeDirective string = "rust_mode"
 
-	modePureBazel         string = "pure_bazel"
-	modeGenerateFromCargo string = "generate_from_cargo"
+	modePureBazel          string = "pure_bazel"
+	modeGenerateFromCargo  string = "generate_from_cargo"
+	modeGenerateFromLayout string = "generate_from_layout"
+
+	modes = []string{modePureBazel, modeGenerateFromCargo, modeGenerateFromLayout}
 
 	// Path to Cargo.Bazel.lock.
 	// Use either rust_lockfile or rust_cargo_lockfile, not both.
@@ -34,6 +43,10 @@ var (
 
 	// Path to Cargo.lock.
 	cargoLockfileDirective string = "rust_cargo_lockfile"
+
+	// Path to the MODULE.bazel, or a file it includes, with the crate.spec() tags of a
+	// crate_universe repository made by crate.from_specs().
+	crateSpecsDirective string = "rust_crate_specs"
 
 	// Label prefix for external crates, e.g. @crates//:
 	cratesPrefixDirective string = "rust_crates_prefix"
@@ -115,11 +128,27 @@ type rustLang struct {
 	AllCrateSets []scopedCrateSet
 }
 
-func NewLanguage() language.Language {
-	return &rustLang{
-		Parser:       NewParser(),
-		AllCrateSets: []scopedCrateSet{},
+var (
+	_ language.Language   = (*rustLang)(nil)
+	_ language.OnStarter  = (*rustLang)(nil)
+	_ language.Generator  = (*rustLang)(nil)
+	_ language.OnFinisher = (*rustLang)(nil)
+	_ config.Configurer   = (*rustLang)(nil)
+	_ resolve.Indexer     = (*rustLang)(nil)
+	_ resolve.Resolver    = (*rustLang)(nil)
+)
+
+func NewV2() language.Language {
+	return &rustLang{}
+}
+
+func (l *rustLang) OnStart(ctx context.Context) error {
+	parser, err := StartParser(ctx)
+	if err != nil {
+		return gzerrors.WithSeverity(gzerrors.Critical, fmt.Errorf("could not start the parser: %w", err))
 	}
+	l.Parser = parser
+	return nil
 }
 
 func (*rustLang) Name() string { return langName }
@@ -138,81 +167,34 @@ var resolvableDefs = append(
 	cargoDefs...,
 )
 
-func (*rustLang) Kinds() map[string]rule.KindInfo {
-	kinds := make(map[string]rule.KindInfo)
+func (*rustLang) Kinds() []rule.KindInfo {
+	var kinds []rule.KindInfo
 
-	for _, commonDef := range commonDefs {
-		kinds[commonDef] = rule.KindInfo{
-			NonEmptyAttrs:  map[string]bool{"srcs": true},
-			MergeableAttrs: map[string]bool{"srcs": true, "deps": true, "proc_macro_deps": true},
-			ResolveAttrs:   map[string]bool{"deps": true, "proc_macro_deps": true},
+	add := func(names []string, from label.Label, info rule.KindInfo) {
+		for _, name := range names {
+			info.Name = name
+			info.LoadedFrom = from
+			kinds = append(kinds, info)
 		}
 	}
 
-	for _, protoDef := range protoDefs {
-		kinds[protoDef] = rule.KindInfo{
-			MergeableAttrs: map[string]bool{},
-			ResolveAttrs:   map[string]bool{},
-		}
+	compiled := rule.KindInfo{
+		NonEmptyAttrs:  map[string]bool{"srcs": true},
+		MergeableAttrs: map[string]bool{"srcs": true, "deps": true, "proc_macro_deps": true},
+		ResolveAttrs:   map[string]bool{"deps": true, "proc_macro_deps": true},
 	}
 
-	for _, prostDef := range prostDefs {
-		kinds[prostDef] = rule.KindInfo{
-			MergeableAttrs: map[string]bool{},
-			ResolveAttrs:   map[string]bool{},
-		}
-	}
-
-	for _, cargoDef := range cargoDefs {
-		kinds[cargoDef] = rule.KindInfo{
-			NonEmptyAttrs:  map[string]bool{"srcs": true},
-			MergeableAttrs: map[string]bool{"srcs": true, "deps": true, "proc_macro_deps": true},
-			ResolveAttrs:   map[string]bool{"deps": true, "proc_macro_deps": true},
-		}
-	}
-
-	for _, cargoLintsDef := range cargoLintsDefs {
-		kinds[cargoLintsDef] = rule.KindInfo{
-			MergeableAttrs: map[string]bool{},
-			ResolveAttrs:   map[string]bool{},
-		}
-	}
+	add(commonDefs, label.New("rules_rust", "rust", "defs.bzl"), compiled)
+	add(protoDefs, label.New("rules_rust", "proto", "proto.bzl"), rule.KindInfo{})
+	add(prostDefs, label.New("rules_rust_prost", "", "defs.bzl"), rule.KindInfo{})
+	add(cargoDefs, label.New("rules_rust", "cargo", "defs.bzl"), compiled)
+	add(cargoLintsDefs, label.New("rules_rust", "cargo", "defs.bzl"), rule.KindInfo{})
 
 	return kinds
 }
 
-func (*rustLang) Loads() []rule.LoadInfo {
-	return []rule.LoadInfo{
-		{
-			Name:    "@rules_rust//rust:defs.bzl",
-			Symbols: commonDefs,
-		},
-		{
-			Name:    "@rules_rust//proto:proto.bzl",
-			Symbols: protoDefs,
-		},
-		{
-			Name:    "@rules_rust_prost//:defs.bzl",
-			Symbols: prostDefs,
-		},
-		{
-			Name:    "@rules_rust//cargo:defs.bzl",
-			Symbols: append(cargoDefs, cargoLintsDefs...),
-		},
-	}
-}
-
-func (*rustLang) Fix(c *config.Config, f *rule.File) {}
-
-func (*rustLang) RegisterFlags(fs *flag.FlagSet, cmd string, c *config.Config) {
-}
-
-func (l *rustLang) CheckFlags(fs *flag.FlagSet, c *config.Config) error {
-	return nil
-}
-
 func (*rustLang) KnownDirectives() []string {
-	return []string{modeDirective, lockfileDirective, cargoLockfileDirective,
+	return []string{modeDirective, lockfileDirective, cargoLockfileDirective, crateSpecsDirective,
 		cratesPrefixDirective, procMacroOverrideDirective, allowUnusedCrateDirective,
 		rustFeatureDirective, defaultFeaturesDirective, defaultEditionDirective,
 		srcsGlobDirective, ignoreImportDirective, extractCargoLintsDirective}
@@ -223,22 +205,21 @@ func (l *rustLang) GetConfig(c *config.Config) *rustConfig {
 	return c.Exts[l.Name()].(*rustConfig)
 }
 
-func (l *rustLang) HandleBooleanDirective(c *config.Config,
+func (l *rustLang) HandleBooleanDirective(p *problems,
 	directiveKey string, directiveValue string, from *rule.File) (string, bool) {
 	split := strings.Split(directiveValue, " ")
 	if len(split) != 2 || (split[1] != "true" && split[1] != "false") {
-		l.Log(c, logFatal, from, "bad %s, should be gazelle:%s <crate> <true|false>",
+		p.Fatal(from, "bad %s, should be gazelle:%s <crate> <true|false>",
 			directiveKey, directiveKey)
+		return "", false
 	}
-	value, err := strconv.ParseBool(split[1])
-	if err != nil {
-		l.Log(c, logFatal, from, "bad %s, should be gazelle:%s <crate> <true|false>",
-			directiveKey, directiveKey)
-	}
-	return split[0], value
+	return split[0], split[1] == "true"
 }
 
-func (l *rustLang) Configure(c *config.Config, rel string, from *rule.File) {
+func (l *rustLang) Configure(ctx context.Context, args config.ConfigureArgs) error {
+	c, rel, from := args.Config, args.Rel, args.File
+	p := &problems{}
+
 	var cfg *rustConfig
 	if _, ok := c.Exts[l.Name()]; !ok {
 		cfg = &rustConfig{
@@ -260,11 +241,11 @@ func (l *rustLang) Configure(c *config.Config, rel string, from *rule.File) {
 	}
 	c.Exts[l.Name()] = cfg
 
-	addCrateSet := func(directive rule.Directive, cargo bool) {
+	addCrateSet := func(directive rule.Directive, read func(*problems, string) *LockfileCrates) {
 		// Storing the crate set in the configuration allows for multiple instances of
 		// crate_universe or vendored crates in the same repo.
 		lockfile := path.Join(c.RepoRoot, rel, directive.Value)
-		cfg.LockfileCrates = l.NewLockfileCrates(c, lockfile, cargo)
+		cfg.LockfileCrates = read(p, lockfile)
 
 		allowedUnusedCrates := make(map[string]bool)
 		if from != nil {
@@ -286,27 +267,29 @@ func (l *rustLang) Configure(c *config.Config, rel string, from *rule.File) {
 	if from != nil {
 		for _, directive := range from.Directives {
 			if directive.Key == modeDirective {
-				if directive.Value != modePureBazel && directive.Value != modeGenerateFromCargo {
-					l.Log(c, logFatal, from, "bad %s: %s, valid options are %v", modeDirective,
-						directive.Value, []string{modePureBazel, modeGenerateFromCargo})
+				if !SliceContains(modes, directive.Value) {
+					p.Fatal(from, "bad %s: %s, valid options are %v", modeDirective,
+						directive.Value, modes)
 				}
 				cfg.Mode = directive.Value
 			} else if directive.Key == lockfileDirective {
-				addCrateSet(directive, false)
+				addCrateSet(directive, l.ReadBazelLockfile)
 			} else if directive.Key == cargoLockfileDirective {
-				addCrateSet(directive, true)
+				addCrateSet(directive, l.ReadCargoLockfile)
+			} else if directive.Key == crateSpecsDirective {
+				addCrateSet(directive, ReadCrateSpecs)
 			} else if directive.Key == cratesPrefixDirective {
 				cfg.CratesPrefix = directive.Value
 			} else if directive.Key == procMacroOverrideDirective {
-				key, value := l.HandleBooleanDirective(c, directive.Key, directive.Value, from)
+				key, value := l.HandleBooleanDirective(p, directive.Key, directive.Value, from)
 				cfg.ProcMacroOverrides[key] = value
 			} else if directive.Key == rustFeatureDirective {
-				key, value := l.HandleBooleanDirective(c, directive.Key, directive.Value, from)
+				key, value := l.HandleBooleanDirective(p, directive.Key, directive.Value, from)
 				cfg.EnabledFeatures[key] = value
 			} else if directive.Key == defaultFeaturesDirective {
 				value, err := strconv.ParseBool(directive.Value)
 				if err != nil {
-					l.Log(c, logFatal, "bad %s, should be gazelle:%s <true|false>",
+					p.Fatal(from, "bad %s, should be gazelle:%s <true|false>",
 						directive.Key, directive.Key)
 				}
 				cfg.DefaultFeatures = value
@@ -315,7 +298,7 @@ func (l *rustLang) Configure(c *config.Config, rel string, from *rule.File) {
 			} else if directive.Key == srcsGlobDirective {
 				value, err := strconv.ParseBool(directive.Value)
 				if err != nil {
-					l.Log(c, logFatal, from, "bad %s, should be gazelle:%s <true|false>",
+					p.Fatal(from, "bad %s, should be gazelle:%s <true|false>",
 						directive.Key, directive.Key)
 				}
 				cfg.SrcsGlob = value
@@ -324,7 +307,7 @@ func (l *rustLang) Configure(c *config.Config, rel string, from *rule.File) {
 			} else if directive.Key == extractCargoLintsDirective {
 				value, err := strconv.ParseBool(directive.Value)
 				if err != nil {
-					l.Log(c, logFatal, "bad %s, should be gazelle:%s <true|false>",
+					p.Fatal(from, "bad %s, should be gazelle:%s <true|false>",
 						directive.Key, directive.Key)
 				}
 				cfg.ExtractCargoLints = value
@@ -335,18 +318,24 @@ func (l *rustLang) Configure(c *config.Config, rel string, from *rule.File) {
 	for k, v := range c.KindMap {
 		cfg.KindMapInverse[v.KindName] = k
 	}
+
+	return p.Err()
 }
 
-func (l *rustLang) DoneResolving(c *config.Config) {
-	// NOTE: This is part of the gazelle interface as the result of a patch. If the patch is not
-	// applied, things will still work, but you will not get support for reporting unused crates.
+func (l *rustLang) OnFinish(ctx context.Context) error {
+	p := &problems{}
 
 	for _, crateSet := range l.AllCrateSets {
 		unusedCrates := crateSet.LockfileCrates.UnusedCrates(crateSet.AllowedUnusedCrates)
 		if len(unusedCrates) > 0 {
-			l.Log(c, logWarn, crateSet.Pkg, "unused crates: [%s]", strings.Join(unusedCrates, ", "))
+			p.Add(crateSet.Pkg, "unused crates: [%s]", strings.Join(unusedCrates, ", "))
 		}
 	}
+
+	if err := l.Parser.Stop(); err != nil {
+		p.Add("", "the parser failed: %v", err)
+	}
+	return p.Err()
 }
 
 func (l *rustLang) GetMappedKindInverse(c *config.Config, kind string) string {

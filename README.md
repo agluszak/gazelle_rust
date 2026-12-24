@@ -16,12 +16,8 @@ bazel_dep(name = "gazelle_rust", version = "0.1.0")
 
 See also [`example/MODULE.bazel`](./example/MODULE.bazel) for a full setup.
 
-gazelle\_rust requires rules_rust 0.40.0 or later. Previous versions required a patch to
-rules\_rust.
-
-gazelle\_rust includes a patch to gazelle which allows for reporting unused crate\_universe
-dependencies. If you do not include the patch, everything else will still work fine but unused
-crate\_universe dependencies will not be reported.
+gazelle\_rust requires Bazel 9 and is written against the interface of Gazelle 2. It works with the
+`2.0.0-beta.3` release of the `gazelle` module.
 
 If you want to use the tip of main rather than the latest release on the Bazel Central Registery,
 then you can use `archive_override` like this:
@@ -104,6 +100,31 @@ corresponding `"edition"` attribute will be added to the generated targets. If
 `gazelle:rust_default_edition` is not set, the `"edition"` attribute will always be added when it is
 specified.
 
+## Generation from the folder layout
+
+Without `Cargo.toml` files, gazelle\_rust can still generate one target per crate instead of one per
+source file:
+
+```py
+# gazelle:rust_mode generate_from_layout
+```
+
+In this mode, crates are found in the places where Cargo looks for them by default. In the build file
+of a directory `shapes`, gazelle\_rust generates:
+
+ * `rust_library` or `rust_proc_macro` named `shapes` for `shapes/src/lib.rs`
+ * `rust_binary` named `shapes` for `shapes/src/main.rs`; the library is then named `shapes_lib`
+ * `rust_binary` for every `shapes/src/bin/<name>.rs` and `shapes/src/bin/<name>/main.rs`
+ * `rust_test` for every `shapes/tests/<name>.rs` and `shapes/tests/<name>/main.rs`
+ * `rust_binary`, tagged `bench` or `example`, for the same in `shapes/benches` and `shapes/examples`
+ * `cargo_build_script` for `shapes/build.rs`
+ * `rust_test` for each of these crates that has unit tests
+
+The `srcs` of each crate are its root and all modules that it declares. The edition is the one of the
+Rust toolchain.
+
+In this mode and in `generate_from_cargo` mode, a target is removed once all of its sources are gone.
+
 ## Crate features
 
 gazelle\_rust reads the set of features in the `crate_features` attribute and skips adding
@@ -159,7 +180,14 @@ how to configure gazelle\_rust to resolve crate universe dependencies.
 Different configurations of crate universe use either a cargo lockfile (`Cargo.lock`) or a custom
 lockfile (`Cargo.Bazel.lock`), and gazelle\_rust supports both. Use the directive
 `gazelle:rust_cargo_lockfile` to indicate a cargo lockfile and `gazelle:rust_lockfile` to indicate a
-custom lockfile. These options are mutually exclusive.
+custom lockfile.
+
+If crates are declared with `crate.spec()` and `crate.from_specs()`, no lockfile is needed. Use the
+directive `gazelle:rust_crate_specs` to indicate the `MODULE.bazel`, or the file it includes, with the
+`crate.spec()` tags. A tag does not say whether its crate is a proc macro, so those that are need
+`# gazelle:rust_override_proc_macro <crate name> true`.
+
+These three options are mutually exclusive.
 
 Additionally, you must tell rules\_rust the prefix for all crate universe labels using the
 `gazelle:rust_crates_prefix` directive, e.g. `@crates//:` for a repository rule approach or

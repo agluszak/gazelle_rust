@@ -11,7 +11,7 @@ pub fn get_bazel_lockfile_crates(lockfile_path: PathBuf) -> Result<Vec<Package>,
         Err(err) => {
             eprintln!(
                 "Could not parse lockfile {}: {}",
-                &lockfile_path.to_str().unwrap_or("<utf-8 decode error>"),
+                lockfile_path.to_str().unwrap_or("<utf-8 decode error>"),
                 err,
             );
             std::process::exit(1);

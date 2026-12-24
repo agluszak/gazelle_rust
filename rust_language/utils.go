@@ -1,51 +1,55 @@
 package rust_language
 
 import (
+	"errors"
 	"fmt"
-	"log"
 
-	"github.com/bazelbuild/bazel-gazelle/config"
-	"github.com/bazelbuild/bazel-gazelle/label"
-	"github.com/bazelbuild/bazel-gazelle/rule"
+	gzerrors "github.com/bazel-contrib/bazel-gazelle/v2/errors"
+	"github.com/bazel-contrib/bazel-gazelle/v2/label"
+	"github.com/bazel-contrib/bazel-gazelle/v2/rule"
 )
 
-type logLevel int
+// problems collects what goes wrong during one call from Gazelle, so that a single call can report
+// more than one problem.
+type problems struct {
+	errs []error
+}
 
-const (
-	logFatal logLevel = iota
-	logErr
-	logWarn
-	logInfo
-)
+// Add records a problem that Gazelle reports before carrying on. It fails the run in strict mode.
+func (p *problems) Add(from any, format string, args ...any) {
+	p.errs = append(p.errs, errorFrom(from, format, args...))
+}
 
-func (l *rustLang) Log(c *config.Config, level logLevel, from interface{}, msg string, args ...interface{}) {
-	fmtMsg := fmt.Sprintf(msg, args...)
+// Fatal records a problem that makes Gazelle stop as soon as the current call returns.
+func (p *problems) Fatal(from any, format string, args ...any) {
+	p.errs = append(p.errs, gzerrors.WithSeverity(gzerrors.Critical, errorFrom(from, format, args...)))
+}
 
-	var fromStr string
+func (p *problems) Err() error {
+	return errors.Join(p.errs...)
+}
+
+func errorFrom(from any, format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+
+	var place string
 	switch f := from.(type) {
 	case label.Label:
-		fromStr = f.String()
+		place = f.String()
 	case string:
-		fromStr = f
+		place = f
 	case *rule.File:
 		if f != nil {
-			fromStr = f.Path
-		} else {
-			fromStr = ""
+			place = f.Path
 		}
 	default:
-		log.Panicf("unsupported from type: %v", from)
+		panic(fmt.Sprintf("unsupported from type: %T", from))
 	}
 
-	if fromStr != "" {
-		fromStr = fmt.Sprintf("%s: ", fromStr)
+	if place == "" {
+		return err
 	}
-
-	if level == logFatal || (level != logInfo && c.Strict) {
-		log.Fatalf("%s%s", fromStr, fmtMsg)
-	} else {
-		log.Printf("%s%s", fromStr, fmtMsg)
-	}
+	return fmt.Errorf("%s: %w", place, err)
 }
 
 func SliceContains(slice []string, value string) bool {

@@ -1,0 +1,4 @@
+# gazelle:rust_mode generate_from_layout
+# gazelle:rust_crate_specs MODULE.bazel
+# gazelle:rust_crates_prefix @crates//:
+# gazelle:rust_override_proc_macro indoc true

@@ -1,17 +1,17 @@
 package rust_language
 
 import (
-	"log"
+	"context"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
-	"github.com/bazelbuild/bazel-gazelle/config"
-	"github.com/bazelbuild/bazel-gazelle/label"
-	"github.com/bazelbuild/bazel-gazelle/language"
-	"github.com/bazelbuild/bazel-gazelle/rule"
+	"github.com/bazel-contrib/bazel-gazelle/v2/label"
+	"github.com/bazel-contrib/bazel-gazelle/v2/language"
+	"github.com/bazel-contrib/bazel-gazelle/v2/rule"
 
 	pb "github.com/calsign/gazelle_rust/proto"
 )
@@ -180,20 +180,24 @@ func CloneRule(oldRule *rule.Rule) *rule.Rule {
 	return newRule
 }
 
-func (l *rustLang) GenerateRules(args language.GenerateArgs) language.GenerateResult {
-	cfg := l.GetConfig(args.Config)
-	switch cfg.Mode {
+func (l *rustLang) Generate(ctx context.Context, args language.GenerateArgs) (language.GenerateResult, error) {
+	p := &problems{}
+
+	var result language.GenerateResult
+	switch mode := l.GetConfig(args.Config).Mode; mode {
 	case modePureBazel:
-		return l.generateRulesPureBazel(args)
+		result = l.generateRulesPureBazel(p, args)
 	case modeGenerateFromCargo:
-		return l.generateRulesFromCargo(args)
+		result = l.generateRulesFromPackage(p, args, l.packageFromCargoToml(p, &args))
+	case modeGenerateFromLayout:
+		result = l.generateRulesFromPackage(p, args, l.packageFromLayout(p, &args))
 	default:
-		log.Panicf("unrecognized mode")
-		return language.GenerateResult{}
+		p.Fatal(args.File, "unrecognized mode %s", mode)
 	}
+	return result, p.Err()
 }
 
-func (l *rustLang) generateRulesPureBazel(args language.GenerateArgs) language.GenerateResult {
+func (l *rustLang) generateRulesPureBazel(p *problems, args language.GenerateArgs) language.GenerateResult {
 	result := language.GenerateResult{}
 
 	filesInExistingRules := map[string]bool{}
@@ -225,7 +229,7 @@ func (l *rustLang) generateRulesPureBazel(args language.GenerateArgs) language.G
 		if rule.Kind() == "rust_test" {
 			if crateName := getTestCrate(rule, args.Config.RepoName, args.Rel); crateName != "" {
 				if _, ok := testRules[crateName]; ok {
-					l.Log(args.Config, logWarn, args.File, "found multiple crate test rules for %s\n", crateName)
+					p.Add(args.File, "found multiple crate test rules for %s", crateName)
 				}
 				testRules[crateName] = rule
 			}
@@ -259,7 +263,7 @@ func (l *rustLang) generateRulesPureBazel(args language.GenerateArgs) language.G
 					filesInExistingRules[file] = true
 
 					if strings.HasSuffix(file, ".rs") {
-						response := l.parseFile(args.Config, file, enabled_features, &args)
+						response := l.parseFile(p, file, enabled_features, &args)
 						if response != nil {
 							modules = append(modules, discoveredModule{response: response})
 						}
@@ -273,7 +277,7 @@ func (l *rustLang) generateRulesPureBazel(args language.GenerateArgs) language.G
 
 	for _, file := range args.RegularFiles {
 		if !filesInExistingRules[file] && strings.HasSuffix(file, ".rs") {
-			response := l.parseFile(args.Config, file, []string{}, &args)
+			response := l.parseFile(p, file, []string{}, &args)
 			if response == nil {
 				continue
 			}
@@ -282,7 +286,7 @@ func (l *rustLang) generateRulesPureBazel(args language.GenerateArgs) language.G
 
 			ruleName := freshRuleName(strings.TrimSuffix(file, ".rs"), existingRuleNames)
 			if ruleName == nil {
-				l.Log(args.Config, logWarn, args.File, "could not find a suitable rule name, all candidates already taken")
+				p.Add(args.File, "could not find a suitable rule name, all candidates already taken")
 				continue
 			}
 
@@ -311,7 +315,7 @@ func (l *rustLang) generateRulesPureBazel(args language.GenerateArgs) language.G
 			if existingTestRule == nil {
 				testRuleName := freshRuleName(ruleData.rule.Name()+"_test", existingRuleNames)
 				if testRuleName == nil {
-					l.Log(args.Config, logWarn, args.File, "could not find a suitable test rule name, all candidates already taken")
+					p.Add(args.File, "could not find a suitable test rule name, all candidates already taken")
 					continue
 				}
 
@@ -335,7 +339,7 @@ func (l *rustLang) generateRulesPureBazel(args language.GenerateArgs) language.G
 	return result
 }
 
-func (l *rustLang) parseFile(c *config.Config, file string, enabledFeatures []string, args *language.GenerateArgs) *pb.RustImportsResponse {
+func (l *rustLang) parseFile(p *problems, file string, enabledFeatures []string, args *language.GenerateArgs) *pb.RustImportsResponse {
 	request := &pb.RustImportsRequest{
 		AbsolutePath:    path.Join(args.Dir, file),
 		RelativePath:    file,
@@ -344,128 +348,77 @@ func (l *rustLang) parseFile(c *config.Config, file string, enabledFeatures []st
 
 	response, err := l.Parser.Parse(request)
 	if err != nil {
-		l.Log(c, logFatal, file, "failed to parse %s: %v", file, err)
+		p.Fatal(file, "failed to parse %s: %v", file, err)
+		return nil
 	}
 	if !response.Success {
 		// TODO: It's debatable whether this should be a warning or a fatal error. Having a warning
 		// is probably the least surprising, although it could be frustrating to have a bunch of new
 		// gazelle errors if there's a parse error in a library that many things depend on.
-		l.Log(c, logWarn, file, "failed to parse %s: %s", file, response.ErrorMsg)
+		p.Add(file, "failed to parse %s: %s", file, response.ErrorMsg)
 		return nil
 	}
 	return response
 }
 
-func (l *rustLang) generateRulesFromCargo(args language.GenerateArgs) language.GenerateResult {
+func (l *rustLang) generateRulesFromPackage(p *problems, args language.GenerateArgs, pkg *rustPackage) language.GenerateResult {
 	result := language.GenerateResult{}
+	if pkg == nil {
+		return result
+	}
 	cfg := l.GetConfig(args.Config)
 
-	hasBuildScript := false
-	parentCrateName := ""
-	parentCrateEdition := ""
-	var enabledFeatures []string = []string{}
-	for _, src := range args.RegularFiles {
-		if src == "build.rs" {
-			hasBuildScript = true
-		}
+	hasMainRs := len(pkg.Binaries) > 0
+
+	// cargo_build_script does not use lint_config, so a package with nothing else needs no lints
+	hasAnyRustTargets := pkg.Library != nil || len(pkg.Binaries) > 0 || len(pkg.Tests) > 0 ||
+		len(pkg.Benches) > 0 || len(pkg.Examples) > 0
+
+	if pkg.LintConfig != "" && hasAnyRustTargets {
+		lintsRule := rule.NewRule("extract_cargo_lints", "workspace_lints")
+		lintsRule.SetAttr("manifest", "Cargo.toml")
+		lintsRule.SetAttr("workspace", "//:Cargo.toml")
+		result.Gen = append(result.Gen, lintsRule)
+		result.Imports = append(result.Imports, RuleData{
+			rule:            lintsRule,
+			modules:         []discoveredModule{},
+			parentCrateName: pkg.Name,
+			aliases:         pkg.Aliases,
+		})
 	}
 
-	// dependency aliases extracted from Cargo.toml (package_name -> local_name)
-	dependencyAliases := make(map[string]string)
-
-	for _, file := range args.RegularFiles {
-		if file == "Cargo.toml" {
-			if response := l.parseCargoToml(args.Config, file, &args); response != nil {
-				parentCrateName = response.Name
-				parentCrateEdition = response.Edition
-				for _, feature := range response.DefaultFeatures {
-					if isEnabled, ok := cfg.EnabledFeatures[feature]; ok {
-						if isEnabled {
-							enabledFeatures = append(enabledFeatures, feature)
-						}
-					} else {
-						if cfg.DefaultFeatures {
-							enabledFeatures = append(enabledFeatures, feature)
-						}
-					}
-				}
-				for _, feature := range response.NonDefaultFeatures {
-					if isEnabled, ok := cfg.EnabledFeatures[feature]; ok {
-						if isEnabled {
-							enabledFeatures = append(enabledFeatures, feature)
-						}
-					}
-				}
-				sort.Strings(enabledFeatures)
-
-				// Extract dependency aliases from Cargo.toml
-				for _, alias := range response.DependencyAliases {
-					dependencyAliases[alias.PackageName] = alias.LocalName
-				}
-
-				// Determine if there are binaries (which would have main.rs files)
-				hasMainRs := len(response.Binaries) > 0
-
-				// Check if we're generating any Rust targets that use lint_config
-				// Note: cargo_build_script does not use lint_config, so we exclude it
-				hasAnyRustTargets := response.Library != nil ||
-					len(response.Binaries) > 0 ||
-					len(response.Tests) > 0 ||
-					len(response.Benches) > 0 ||
-					len(response.Examples) > 0
-
-				// Generate extract_cargo_lints target only if we're generating Rust targets that use it
-				if cfg.ExtractCargoLints && hasAnyRustTargets {
-					lintsRule := rule.NewRule("extract_cargo_lints", "workspace_lints")
-					lintsRule.SetAttr("manifest", "Cargo.toml")
-					lintsRule.SetAttr("workspace", "//:Cargo.toml")
-					result.Gen = append(result.Gen, lintsRule)
-					result.Imports = append(result.Imports, RuleData{
-						rule:            lintsRule,
-						modules:         []discoveredModule{},
-						testedCrate:     nil,
-						buildScript:     nil,
-						parentCrateName: parentCrateName,
-						aliases:         dependencyAliases,
-					})
-				}
-
-				if response.Library != nil {
-					// if there is a main.rs next to lib.rs, they will both have the same crate
-					// name; need to give the library a different name
-					suffix := ""
-					for _, binary := range response.Binaries {
-						if binary.Name == response.Library.Name {
-							suffix = "_lib"
-							break
-						}
-					}
-
-					kind := "rust_library"
-					if response.Library.ProcMacro {
-						kind = "rust_proc_macro"
-					}
-
-					l.generateCargoRule(args.Config, &args, response.Library, kind, suffix, []string{}, hasBuildScript, hasMainRs, parentCrateName, parentCrateEdition, enabledFeatures, dependencyAliases, &result)
-				}
-				for _, binary := range response.Binaries {
-					l.generateCargoRule(args.Config, &args, binary, "rust_binary", "", []string{}, hasBuildScript, false, parentCrateName, parentCrateEdition, enabledFeatures, dependencyAliases, &result)
-				}
-				for _, test := range response.Tests {
-					l.generateCargoRule(args.Config, &args, test, "rust_test", "", []string{}, hasBuildScript, false, parentCrateName, parentCrateEdition, enabledFeatures, dependencyAliases, &result)
-				}
-				for _, bench := range response.Benches {
-					l.generateCargoRule(args.Config, &args, bench, "rust_binary", "", []string{"bench"}, hasBuildScript, false, parentCrateName, parentCrateEdition, enabledFeatures, dependencyAliases, &result)
-				}
-				for _, example := range response.Examples {
-					l.generateCargoRule(args.Config, &args, example, "rust_binary", "", []string{"example"}, hasBuildScript, false, parentCrateName, parentCrateEdition, enabledFeatures, dependencyAliases, &result)
-				}
+	if pkg.Library != nil {
+		// if there is a main.rs next to lib.rs, they will both have the same crate
+		// name; need to give the library a different name
+		suffix := ""
+		for _, binary := range pkg.Binaries {
+			if binary.Name == pkg.Library.Name {
+				suffix = "_lib"
+				break
 			}
 		}
-	}
 
-	if hasBuildScript {
-		l.generateBuildScript(args.Config, &args, parentCrateName, parentCrateEdition, enabledFeatures, dependencyAliases, &result)
+		kind := "rust_library"
+		if pkg.Library.ProcMacro {
+			kind = "rust_proc_macro"
+		}
+
+		l.generateCrateRule(p, &args, pkg, pkg.Library, kind, suffix, nil, hasMainRs, &result)
+	}
+	for _, binary := range pkg.Binaries {
+		l.generateCrateRule(p, &args, pkg, binary, "rust_binary", "", nil, false, &result)
+	}
+	for _, test := range pkg.Tests {
+		l.generateCrateRule(p, &args, pkg, test, "rust_test", "", nil, false, &result)
+	}
+	for _, bench := range pkg.Benches {
+		l.generateCrateRule(p, &args, pkg, bench, "rust_binary", "", []string{"bench"}, false, &result)
+	}
+	for _, example := range pkg.Examples {
+		l.generateCrateRule(p, &args, pkg, example, "rust_binary", "", []string{"example"}, false, &result)
+	}
+	if pkg.HasBuildScript {
+		l.generateBuildScript(p, &args, pkg, &result)
 	}
 
 	existingRuleNames := make(map[string]bool)
@@ -487,22 +440,18 @@ func (l *rustLang) generateRulesFromCargo(args language.GenerateArgs) language.G
 			if hasTest {
 				testRuleName := freshRuleName(ruleData.rule.Name()+"_test", existingRuleNames)
 				if testRuleName == nil {
-					l.Log(args.Config, logWarn, args.File, "could not find a suitable test rule name, all candidates already taken")
+					p.Add(args.File, "could not find a suitable test rule name, all candidates already taken")
 					continue
 				}
 
 				testRule := rule.NewRule("rust_test", *testRuleName)
 				testRule.SetAttr("crate", ":"+ruleData.rule.Name())
-				testRule.SetAttr("compile_data", []string{"Cargo.toml"})
-				if len(enabledFeatures) > 0 {
-					testRule.SetAttr("crate_features", enabledFeatures)
+				if len(pkg.CompileData) > 0 {
+					testRule.SetAttr("compile_data", pkg.CompileData)
 				}
-				if parentCrateEdition != "" && parentCrateEdition != cfg.DefaultEdition {
-					testRule.SetAttr("edition", parentCrateEdition)
-				}
-
-				if cfg.ExtractCargoLints {
-					testRule.SetAttr("lint_config", ":workspace_lints")
+				pkg.setCommonAttrs(testRule)
+				if pkg.LintConfig != "" {
+					testRule.SetAttr("lint_config", pkg.LintConfig)
 				}
 
 				result.Gen = append(result.Gen, testRule)
@@ -510,12 +459,14 @@ func (l *rustLang) generateRulesFromCargo(args language.GenerateArgs) language.G
 					rule:            testRule,
 					modules:         ruleData.modules,
 					testedCrate:     ruleData.rule,
-					parentCrateName: parentCrateName,
-					aliases:         dependencyAliases,
+					parentCrateName: pkg.Name,
+					aliases:         pkg.Aliases,
 				})
 			}
 		}
 	}
+
+	result.Empty = l.staleRules(&args, result.Gen)
 
 	// If srcs_glob is enabled, we need to clear the srcs attribute from existing rules
 	// to avoid merge conflicts when replacing explicit file lists with glob expressions.
@@ -536,10 +487,38 @@ func (l *rustLang) generateRulesFromCargo(args language.GenerateArgs) language.G
 	return result
 }
 
-func (l *rustLang) generateCargoRule(c *config.Config, args *language.GenerateArgs,
-	crateInfo *pb.CargoCrateInfo, kind string, suffix string, tags []string,
-	hasBuildScript bool, hasMainRs bool, parentCrateName string, parentCrateEdition string,
-	enabledFeatures []string, dependencyAliases map[string]string, result *language.GenerateResult) {
+// staleRules finds the rules of crates that are gone, and of their unit tests.
+func (l *rustLang) staleRules(args *language.GenerateArgs, generated []*rule.Rule) []*rule.Rule {
+	if args.File == nil {
+		return nil
+	}
+	current := map[string]bool{}
+	for _, r := range generated {
+		current[r.Name()] = true
+	}
+
+	stale := []*rule.Rule{}
+	for _, r := range args.File.Rules {
+		kind := l.GetMappedKindInverse(args.Config, r.Kind())
+		if current[r.Name()] || !SliceContains(commonDefs, kind) {
+			continue
+		}
+		srcs := r.AttrStrings("srcs")
+		tested := getTestCrate(r, args.Config.RepoName, args.Rel)
+		isUnitTest := kind == "rust_test" && tested != "" && r.Name() == tested+"_test"
+		sourcesGone := len(srcs) > 0 && !slices.ContainsFunc(srcs, func(src string) bool {
+			return !strings.HasSuffix(src, ".rs") || strings.ContainsAny(src, ":") || fileExists(src, args)
+		})
+		if isUnitTest || sourcesGone {
+			stale = append(stale, rule.NewRule(kind, r.Name()))
+		}
+	}
+	return stale
+}
+
+func (l *rustLang) generateCrateRule(p *problems, args *language.GenerateArgs, pkg *rustPackage,
+	crateInfo *pb.CargoCrateInfo, kind string, suffix string, tags []string, hasMainRs bool,
+	result *language.GenerateResult) {
 
 	targetName := crateInfo.Name + suffix
 	crateName := crateInfo.Name
@@ -564,19 +543,19 @@ func (l *rustLang) generateCargoRule(c *config.Config, args *language.GenerateAr
 			roots = append(roots, src)
 		}
 	}
-	modules := l.discoverModules(c, roots, enabledFeatures, args)
+	modules := l.discoverModules(p, roots, pkg.Features, args)
 
 	srcs := []string{}
-	compile_data := map[string]bool{"Cargo.toml": true}
+	compile_data := pkg.compileData()
 	discovered := []discoveredModule{}
 
 	for src, module := range modules {
 		response := module.response
 		srcs = append(srcs, src)
-		for _, f := range response.CompileData {
-			compile_data[f] = true
-		}
 		if response != nil {
+			for _, f := range response.CompileData {
+				compile_data[f] = true
+			}
 			discovered = append(discovered, module)
 		}
 	}
@@ -594,16 +573,15 @@ func (l *rustLang) generateCargoRule(c *config.Config, args *language.GenerateAr
 		}
 	}
 	newRule.SetAttr("visibility", []string{"//visibility:public"})
-	newRule.SetAttr("compile_data", setToSortedVector(compile_data))
+	if len(compile_data) > 0 {
+		newRule.SetAttr("compile_data", setToSortedVector(compile_data))
+	}
 
 	if targetName != crateName {
 		newRule.SetAttr("crate_name", crateName)
 	}
 
-	cfg := l.GetConfig(args.Config)
-	if parentCrateEdition != "" && parentCrateEdition != cfg.DefaultEdition {
-		newRule.SetAttr("edition", parentCrateEdition)
-	}
+	pkg.setCommonAttrs(newRule)
 
 	if len(tags) != 0 {
 		newRule.SetAttr("tags", tags)
@@ -612,21 +590,13 @@ func (l *rustLang) generateCargoRule(c *config.Config, args *language.GenerateAr
 	if crateRoot != nil && len(srcs) > 1 {
 		newRule.SetAttr("crate_root", *crateRoot)
 	}
-	if len(enabledFeatures) > 0 {
-		newRule.SetAttr("crate_features", enabledFeatures)
-	}
-
-	if cfg.ExtractCargoLints {
-		newRule.SetAttr("lint_config", ":workspace_lints")
+	if pkg.LintConfig != "" {
+		newRule.SetAttr("lint_config", pkg.LintConfig)
 	}
 
 	var buildScript *label.Label = nil
-	if hasBuildScript && (kind == "rust_library" || kind == "rust_binary") {
-		build_script_label, err := label.Parse(":build_script")
-		if err != nil {
-			l.Log(c, logFatal, "build.rs", "bad build script label: %v\n", err)
-		}
-		buildScript = &build_script_label
+	if pkg.HasBuildScript && (kind == "rust_library" || kind == "rust_binary") {
+		buildScript = &label.Label{Name: "build_script", Relative: true}
 	}
 
 	result.Gen = append(result.Gen, newRule)
@@ -635,18 +605,17 @@ func (l *rustLang) generateCargoRule(c *config.Config, args *language.GenerateAr
 		modules:         discovered,
 		testedCrate:     nil,
 		buildScript:     buildScript,
-		parentCrateName: parentCrateName,
-		aliases:         dependencyAliases,
+		parentCrateName: pkg.Name,
+		aliases:         pkg.Aliases,
 	})
 }
 
-func (l *rustLang) generateBuildScript(c *config.Config, args *language.GenerateArgs,
-	parentCrateName string, parentCrateEdition string, enabledFeatures []string,
-	dependencyAliases map[string]string, result *language.GenerateResult) {
-	modules := l.discoverModules(c, []string{"build.rs"}, enabledFeatures, args)
+func (l *rustLang) generateBuildScript(p *problems, args *language.GenerateArgs, pkg *rustPackage,
+	result *language.GenerateResult) {
+	modules := l.discoverModules(p, []string{"build.rs"}, pkg.Features, args)
 
 	srcs := []string{}
-	compile_data := map[string]bool{"Cargo.toml": true}
+	compile_data := pkg.compileData()
 	discovered := []discoveredModule{}
 
 	for src, module := range modules {
@@ -662,31 +631,26 @@ func (l *rustLang) generateBuildScript(c *config.Config, args *language.Generate
 	newRule := rule.NewRule("cargo_build_script", "build_script")
 	newRule.SetAttr("srcs", srcs)
 	newRule.SetAttr("visibility", []string{"//visibility:public"})
-	newRule.SetAttr("compile_data", setToSortedVector(compile_data))
+	if len(compile_data) > 0 {
+		newRule.SetAttr("compile_data", setToSortedVector(compile_data))
+	}
 	newRule.SetAttr("crate_root", "build.rs")
 
-	cfg := l.GetConfig(args.Config)
-	if parentCrateEdition != "" && parentCrateEdition != cfg.DefaultEdition {
-		newRule.SetAttr("edition", parentCrateEdition)
-	}
-
-	if len(enabledFeatures) > 0 {
-		newRule.SetAttr("crate_features", enabledFeatures)
-	}
+	pkg.setCommonAttrs(newRule)
 
 	result.Gen = append(result.Gen, newRule)
 	result.Imports = append(result.Imports, RuleData{
 		rule:            newRule,
 		modules:         discovered,
 		testedCrate:     nil,
-		parentCrateName: parentCrateName,
-		aliases:         dependencyAliases,
+		parentCrateName: pkg.Name,
+		aliases:         pkg.Aliases,
 	})
 }
 
 // discoverModules parses the given root files and every mod reachable from them, returning each
 // parser response along with whether its file is reachable only from tests.
-func (l *rustLang) discoverModules(c *config.Config, roots []string, enabledFeatures []string,
+func (l *rustLang) discoverModules(p *problems, roots []string, enabledFeatures []string,
 	args *language.GenerateArgs) map[string]discoveredModule {
 
 	type pendingModule struct {
@@ -712,7 +676,7 @@ func (l *rustLang) discoverModules(c *config.Config, roots []string, enabledFeat
 			if _, ok := modules[file]; ok {
 				continue
 			}
-			response := l.parseFile(c, file, enabledFeatures, args)
+			response := l.parseFile(p, file, enabledFeatures, args)
 			modules[file] = discoveredModule{response: response, testOnly: testOnly}
 			if response == nil {
 				continue
@@ -743,7 +707,7 @@ func (l *rustLang) discoverModules(c *config.Config, roots []string, enabledFeat
 				}
 
 				if !fileExists(externModPath, args) {
-					l.Log(c, logWarn, file, "could not find file for mod %s", externMod)
+					p.Add(file, "could not find file for mod %s", externMod)
 					continue
 				}
 
@@ -766,14 +730,15 @@ func (l *rustLang) discoverModules(c *config.Config, roots []string, enabledFeat
 	return modules
 }
 
-func (l *rustLang) parseCargoToml(c *config.Config, file string, args *language.GenerateArgs) *pb.CargoTomlResponse {
+func (l *rustLang) parseCargoToml(p *problems, file string, args *language.GenerateArgs) *pb.CargoTomlResponse {
 	request := &pb.CargoTomlRequest{FilePath: path.Join(args.Dir, file)}
 	response, err := l.Parser.ParseCargoToml(request)
 	if err != nil {
-		l.Log(c, logFatal, file, "failed to parse Cargo.toml: %v", err)
+		p.Fatal(file, "failed to parse Cargo.toml: %v", err)
+		return nil
 	}
 	if !response.Success {
-		l.Log(c, logWarn, file, "failed to parse Cargo.toml: %s", response.ErrorMsg)
+		p.Add(file, "failed to parse Cargo.toml: %s", response.ErrorMsg)
 		return nil
 	}
 	return response
