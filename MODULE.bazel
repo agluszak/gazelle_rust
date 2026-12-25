@@ -31,7 +31,11 @@ rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(edition = "2024")
 use_repo(rust, "rust_toolchains")
 
-register_toolchains("@rust_toolchains//:all")
+# Other modules get the toolchains that they register themselves, or the default ones of rules_rust.
+register_toolchains(
+    "@rust_toolchains//:all",
+    dev_dependency = True,
+)
 
 ### Protobuf (prost)
 
