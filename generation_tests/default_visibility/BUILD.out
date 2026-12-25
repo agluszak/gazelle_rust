@@ -1,0 +1,7 @@
+# gazelle:rust_mode generate_from_layout
+# gazelle:default_visibility //app:__pkg__,//core:__subpackages__
+
+package(default_visibility = [
+    "//app:__pkg__",
+    "//core:__subpackages__",
+])

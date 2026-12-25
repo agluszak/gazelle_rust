@@ -1,0 +1,10 @@
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+# gazelle:default_visibility //app:__pkg__
+
+package(default_visibility = ["//app:__pkg__"])
+
+rust_library(
+    name = "narrow",
+    srcs = ["src/lib.rs"],
+)

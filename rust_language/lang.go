@@ -83,6 +83,10 @@ var (
 	// When enabled in generate_from_cargo mode, creates extract_cargo_lints targets
 	// and adds lint_config attributes to all generated targets.
 	extractCargoLintsDirective string = "rust_extract_cargo_lints"
+
+	// Visibility of new targets, as a comma-separated list. Gazelle's own visibility extension
+	// uses the same directive to set the default_visibility of packages.
+	defaultVisibilityDirective string = "default_visibility"
 )
 
 type rustConfig struct {
@@ -97,6 +101,7 @@ type rustConfig struct {
 	SrcsGlob           bool
 	IgnoredImports     map[string]bool
 	ExtractCargoLints  bool
+	DefaultVisibility  []string
 }
 
 func (cfg *rustConfig) Clone() *rustConfig {
@@ -197,7 +202,8 @@ func (*rustLang) KnownDirectives() []string {
 	return []string{modeDirective, lockfileDirective, cargoLockfileDirective, crateSpecsDirective,
 		cratesPrefixDirective, procMacroOverrideDirective, allowUnusedCrateDirective,
 		rustFeatureDirective, defaultFeaturesDirective, defaultEditionDirective,
-		srcsGlobDirective, ignoreImportDirective, extractCargoLintsDirective}
+		srcsGlobDirective, ignoreImportDirective, extractCargoLintsDirective,
+		defaultVisibilityDirective}
 }
 
 func (l *rustLang) GetConfig(c *config.Config) *rustConfig {
@@ -234,6 +240,7 @@ func (l *rustLang) Configure(ctx context.Context, args config.ConfigureArgs) err
 			SrcsGlob:           false,
 			IgnoredImports:     make(map[string]bool),
 			ExtractCargoLints:  false,
+			DefaultVisibility:  []string{"//visibility:public"},
 		}
 	} else {
 		// NOTE(will): important to clone so that we don't leak state across directories
@@ -265,6 +272,7 @@ func (l *rustLang) Configure(ctx context.Context, args config.ConfigureArgs) err
 	}
 
 	if from != nil {
+		var visibility []string
 		for _, directive := range from.Directives {
 			if directive.Key == modeDirective {
 				if !SliceContains(modes, directive.Value) {
@@ -311,7 +319,13 @@ func (l *rustLang) Configure(ctx context.Context, args config.ConfigureArgs) err
 						directive.Key, directive.Key)
 				}
 				cfg.ExtractCargoLints = value
+			} else if directive.Key == defaultVisibilityDirective {
+				visibility = append(visibility, strings.Split(directive.Value, ",")...)
 			}
+		}
+		// Those of a directory replace the ones of its parents.
+		if len(visibility) > 0 {
+			cfg.DefaultVisibility = visibility
 		}
 	}
 

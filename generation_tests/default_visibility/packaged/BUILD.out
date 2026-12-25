@@ -1,0 +1,11 @@
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+package(default_visibility = [
+    "//app:__pkg__",
+    "//core:__subpackages__",
+])
+
+rust_library(
+    name = "packaged",
+    srcs = ["src/lib.rs"],
+)

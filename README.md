@@ -125,6 +125,18 @@ Rust toolchain.
 
 In this mode and in `generate_from_cargo` mode, a target is removed once all of its sources are gone.
 
+## Visibility
+
+New targets are visible to everything. Gazelle's `default_visibility` directive changes this for a
+directory and those below it:
+
+```py
+# gazelle:default_visibility //shapes:__subpackages__,//tools:__pkg__
+```
+
+Gazelle also writes these to the `default_visibility` of packages that already have a build file. New
+targets in them have no `visibility` of their own, and existing targets keep theirs.
+
 ## Crate features
 
 gazelle\_rust reads the set of features in the `crate_features` attribute and skips adding

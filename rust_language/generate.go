@@ -572,7 +572,7 @@ func (l *rustLang) generateCrateRule(p *problems, args *language.GenerateArgs, p
 			newRule.SetAttr("srcs", srcs)
 		}
 	}
-	newRule.SetAttr("visibility", []string{"//visibility:public"})
+	l.setVisibility(newRule, args)
 	if len(compile_data) > 0 {
 		newRule.SetAttr("compile_data", setToSortedVector(compile_data))
 	}
@@ -610,6 +610,19 @@ func (l *rustLang) generateCrateRule(p *problems, args *language.GenerateArgs, p
 	})
 }
 
+// setVisibility gives a new rule the configured visibility, unless its package has a default one.
+func (l *rustLang) setVisibility(r *rule.Rule, args *language.GenerateArgs) {
+	if args.File != nil && args.File.HasDefaultVisibility() {
+		return
+	}
+	for _, other := range args.OtherGen {
+		if other.Kind() == "package" && other.Attr("default_visibility") != nil {
+			return
+		}
+	}
+	r.SetAttr("visibility", l.GetConfig(args.Config).DefaultVisibility)
+}
+
 func (l *rustLang) generateBuildScript(p *problems, args *language.GenerateArgs, pkg *rustPackage,
 	result *language.GenerateResult) {
 	modules := l.discoverModules(p, []string{"build.rs"}, pkg.Features, args)
@@ -630,7 +643,7 @@ func (l *rustLang) generateBuildScript(p *problems, args *language.GenerateArgs,
 
 	newRule := rule.NewRule("cargo_build_script", "build_script")
 	newRule.SetAttr("srcs", srcs)
-	newRule.SetAttr("visibility", []string{"//visibility:public"})
+	l.setVisibility(newRule, args)
 	if len(compile_data) > 0 {
 		newRule.SetAttr("compile_data", setToSortedVector(compile_data))
 	}
